@@ -2,6 +2,7 @@ from math import fsum
 from dataclasses import dataclass, asdict
 from .contracts import CompletedCall
 from .neighbors import learn,predict_dwell
+from .signoff import reconcile, learning_rows
 
 @dataclass(frozen=True,slots=True)
 class RouteBacktest:
@@ -45,14 +46,17 @@ def summaries(grouped, named, snapshot):
                                     sum(row["manual"] for row in rows),bias,snapshot))
     return output
 
-def compare_k(raw, splits, neighbors=(3, 7, 11)):
+def compare_k(raw, splits, neighbors=(3, 7, 11), notes=()):
     if not neighbors or any(k<1 for k in neighbors) or len(set(neighbors))!=len(neighbors):
         raise ValueError("回放近邻数量必须互异且大于零")
     trials=[]
     for cutoff,horizon in splits:
-        holdouts=rolling_labels(raw,cutoff,horizon)
+        ledger=reconcile(raw,notes,cutoff)
+        training=[row.as_record() for row in learning_rows(ledger)]
+        holdouts=tuple(row.call for row in ledger.rows
+                       if row.usable and cutoff<=row.call.closed<horizon)
         for k in neighbors:
-            model=learn(raw,cutoff,k)
+            model=learn(training,cutoff,k)
             grouped={route:[] for route in sorted({row.line for row in model.references})}
             for row in holdouts:
                 guess=predict_dwell(model,row.line,row.boxes,row.reefer,row.draft,row.cranes,row.yard)

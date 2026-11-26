@@ -15,6 +15,7 @@ class MooringNote:
     signed: bool
     lifted: int
     seal: str
+    received: int | None = None
 
     def __post_init__(self):
         if not self.call or not self.berth or not self.seal:
@@ -23,12 +24,19 @@ class MooringNote:
             raise ValueError("靠泊、作业及离港时钟不同步")
         if self.sequence<1 or self.cranes<1 or self.lifted<0 or type(self.signed) is not bool:
             raise ValueError("签报中的版次、岸桥或箱量有误")
+        if self.received is not None and (type(self.received) is not int or self.received<0):
+            raise ValueError("签报收到时点无效")
+
+    @property
+    def received_at(self) -> int:
+        # 历史台账无单独收到时钟时，以离泊回执时点作为可见时点。
+        return self.departed if self.received is None else self.received
 
 def index_confirmed(raw, closed_asof=None):
     in_records=defaultdict(list)
     for record in raw:
         row=MooringNote(**record)
-        if closed_asof is None or row.departed<=closed_asof:
+        if closed_asof is None or row.received_at<=closed_asof:
             in_records[row.call].append(row)
     registry={}
     faults=[]

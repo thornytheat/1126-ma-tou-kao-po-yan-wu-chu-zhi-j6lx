@@ -3,6 +3,8 @@ from dataclasses import asdict
 from pathlib import Path
 from .tide_slices.wind_windows import adjust_weather
 from .dwell_estimator.backtesting import compare_k, readable
+from .dwell_estimator.signoff import reconcile, learning_rows
+from .dwell_estimator.replay import replay_cutoff
 from .queue_pressure.calibration_review import replay_outcomes
 from .berth_assignment.switching import try_exceptions
 from .turnaround_review.handover_log import audit_actual
@@ -26,13 +28,27 @@ def run(capacity: int | None=None) -> dict:
     controls["capacity"]=cap
     moment=controls["at"]
     past=load("completed_calls.json")
+    outturn_notes=load("signed_outturn_logs.json")
     inbox=register_notices(load("pilot_notices.json"),moment)
     fleet=inbox.active
     windows=plan_from_hydro(fleet,load("harbor_tidal_bulletin.json"),controls["berths"],moment,controls["horizon"])
     constraints=load("pilot_wind_forecasts.json")
     windows,weather_notes=adjust_weather(windows,constraints["reports"],constraints["policy"],moment)
-    prior_error=readable(compare_k(past,[(620,755),(755,890)]))
-    model=learn(past,moment)
+    ledger=reconcile(past,outturn_notes,moment)
+    reconciled_past=[row.as_record() for row in learning_rows(ledger)]
+    prior_error=readable(compare_k(past,[(620,755),(755,890)],notes=outturn_notes))
+    model=learn(reconciled_past,moment)
+    # 逐时点回看：晚到签报在其收到时点之后才进入信息集，预测按当班截面冻结。
+    replay_snapshots=[replay_cutoff(past,outturn_notes,cutoff,horizon)
+                      for cutoff,horizon in ((620,755),(755,890))]
+    replay_evidence=[{
+        "cutoff":snap.cutoff,"horizon":snap.horizon,"training_size":snap.training_size,
+        "corrected":snap.corrected,"excluded":snap.excluded,"pending":snap.pending,
+        "predicted":len(snap.predictions),
+        "covered":sum(item.covered for item in snap.predictions),
+        "average_slip":round(sum(item.slip for item in snap.predictions)/len(snap.predictions),4)
+            if snap.predictions else None,
+    } for snap in replay_snapshots]
     estimated=estimate_all(model,fleet,windows,controls["yard"])
     queue_labels=load("anchorage_outcomes.json")
     pressure_replay=train_pressure(queue_labels,controls["training_cutoff"]-110,controls["training_cutoff"])
@@ -72,8 +88,9 @@ def run(capacity: int | None=None) -> dict:
              "records":[*inbox.events,*line_workload(inbox)]},
             {"title":"潮汐切片","summary":f"共 {sum(map(len,windows.values()))} 段安全泊位窗口",
              "records":summarize_windows(windows)+weather_notes},
-            {"title":"滞港估计","summary":f"参考 {len(model.references)} 个结案航次",
-             "records":duration_evidence(estimated,model)+prior_error},
+            {"title":"滞港估计","summary":f"参考 {len(model.references)} 个结案航次，对账剔除 {len(ledger.exclusions)} 个争议航次",
+             "records":duration_evidence(estimated,model)+replay_evidence+
+                        [row for row in ledger.evidence() if row["state"]!="沿用结案"]+prior_error},
             {"title":"候泊风险","summary":f"使用 {pressure.rows} 条早期结案拟合和后续结案校准",
              "records":list(risks.values())+queue_accuracy},
             {"title":"靠泊调配","summary":f"本截面配额 {cap}，泊位已登记 {len(committed_blocks(assignments))} 个",
